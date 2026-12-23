@@ -1,0 +1,553 @@
+# @name Berlin Uhr 2
+# @desc Weather-colored Creeper + Shuffled Berlin Uhr + Configurable Temp Cutoffs
+# @version 5.6
+# @config lat text "Latitude" default="51.79"
+# @config lon text "Longitude" default="11.14"
+# @config night_pct number "Auto Night Brightness %" default=25
+# @config t_violet number "Cutoff 1: Violet below (C)" default=-5
+# @config t_ice number "Cutoff 2: Ice below (C)" default=0
+# @config t_blue number "Cutoff 3: Blue below (C)" default=10
+# @config t_green number "Cutoff 4: Green below (C)" default=18
+# @config t_orange number "Cutoff 5: Orange below (C)" default=25
+# @config test_temp number "Test Temp C (999 = live)" default=999
+
+import json
+import string
+
+class BerlinUhrMC
+  var api_url, outdoor_c, wait_sec, busy, busy_sec, fetch_ok, skin_col, shadow_col
+  var night_pct, is_night, sunrise_str, sunset_str
+  var t_violet, t_ice, t_blue, t_green, t_orange
+  var rng_state, last_min, order_h5, order_h1, order_m5, order_m1
+  var last_applied_deg, last_cutoff_sig
+  var overlay_text, overlay_col, overlay_sec, overlay_shift_r
+  var preset_idx, dim_idx, info_idx
+  var sec_blink, last_btn_side, combo_sec
+
+  def init()
+    var raw_lat = store.get("lat")
+    var raw_lon = store.get("lon")
+    var lat = (raw_lat != nil && str(raw_lat) != "") ? str(raw_lat) : "51.79"
+    var lon = (raw_lon != nil && str(raw_lon) != "") ? str(raw_lon) : "11.14"
+
+    self.night_pct = self.read_int("night_pct", 25)
+    if self.night_pct < 5 self.night_pct = 5 end
+    if self.night_pct > 100 self.night_pct = 100 end
+
+    self.t_violet = -5
+    self.t_ice = 0
+    self.t_blue = 10
+    self.t_green = 18
+    self.t_orange = 25
+    self.last_cutoff_sig = ""
+    self.load_cutoffs()
+
+    var cached_night = store.get("cached_night")
+    self.is_night = (cached_night == true || cached_night == 1)
+
+    var cached_blink = store.get("sec_blink")
+    self.sec_blink = (cached_blink == nil || cached_blink == true || int(cached_blink) == 1)
+    self.last_btn_side = ""
+    self.combo_sec = 0
+
+    var cached_sr = store.get("cached_sr")
+    var cached_ss = store.get("cached_ss")
+    self.sunrise_str = (cached_sr != nil) ? str(cached_sr) : "--:--"
+    self.sunset_str = (cached_ss != nil) ? str(cached_ss) : "--:--"
+
+    var base_host = "https://api." + "open-meteo.com"
+    var api_path = "/v1/forecast?latitude=" + lat + "&longitude=" + lon
+    var api_params = "&current=temperature_2m,is_day&daily=sunrise,sunset&timezone=auto&forecast_days=1"
+    self.api_url = base_host + api_path + api_params
+
+    self.outdoor_c = store.get("cached_c")
+    self.wait_sec = 900
+    self.busy = false
+    self.busy_sec = 0
+    self.fetch_ok = (self.outdoor_c != nil)
+    self.last_applied_deg = -9999
+
+    self.overlay_text = ""
+    self.overlay_col = 0xFFFFFF
+    self.overlay_sec = 0
+    self.overlay_shift_r = false
+    self.preset_idx = -1
+    self.dim_idx = 0       # 0 = AUTO, 1..5 = 100%, 75%, 50%, 25%, 10%
+    self.info_idx = -1     # 0 = Temp, 1 = Sunrise, 2 = Sunset, 3 = Battery
+
+    self.rng_state = 1234567
+    self.last_min = -1
+    self.order_h5 = [0, 1, 2, 3]
+    self.order_h1 = [0, 1, 2, 3]
+    self.order_m5 = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    self.order_m1 = [0, 1, 2, 3]
+
+    self.sync_palette()
+    self.fetch_weather()
+  end
+
+  def read_int(key, fallback)
+    var val = store.get(key)
+    if val == nil || str(val) == "" return fallback end
+    return int(val)
+  end
+
+  def load_cutoffs()
+    self.t_violet = self.read_int("t_violet", -5)
+    self.t_ice = self.read_int("t_ice", 0)
+    self.t_blue = self.read_int("t_blue", 10)
+    self.t_green = self.read_int("t_green", 18)
+    self.t_orange = self.read_int("t_orange", 25)
+    var sig = str(self.t_violet) + "|" + str(self.t_ice) + "|" + str(self.t_blue) + "|" + str(self.t_green) + "|" + str(self.t_orange)
+    if sig != self.last_cutoff_sig
+      self.last_cutoff_sig = sig
+      self.last_applied_deg = -9999
+    end
+  end
+
+  def extract_hhmm(iso_str)
+    var s = str(iso_str)
+    var t_pos = string.find(s, "T")
+    if t_pos >= 0 && size(s) >= t_pos + 6
+      return s[t_pos + 1 .. t_pos + 5]
+    end
+    return s
+  end
+
+  def button(id)
+    return self.handle_button(id)
+  end
+
+  def on_button(id)
+    return self.handle_button(id)
+  end
+
+  def on_press(id)
+    return self.handle_button(id)
+  end
+
+  def handle_button(id)
+    var s = string.tolower(str(id))
+    var is_left = (string.find(s, "left") >= 0 || s == "0" || s == "1")
+    var is_right = (string.find(s, "right") >= 0 || s == "2" || s == "3")
+
+    if is_left
+      if self.combo_sec > 0 && self.last_btn_side == "right"
+        self.combo_sec = 0
+        self.last_btn_side = ""
+        self.toggle_sec_blink()
+        return true
+      end
+      self.last_btn_side = "left"
+      self.combo_sec = 1
+      self.cycle_left_presets()
+    elif is_right
+      if self.combo_sec > 0 && self.last_btn_side == "left"
+        self.combo_sec = 0
+        self.last_btn_side = ""
+        self.toggle_sec_blink()
+        return true
+      end
+      self.last_btn_side = "right"
+      self.combo_sec = 1
+      self.cycle_right_info()
+    else
+      self.combo_sec = 0
+      self.last_btn_side = ""
+      self.cycle_middle_dimming()
+    end
+    return true
+  end
+
+  def toggle_sec_blink()
+    self.sec_blink = !self.sec_blink
+    store.set("sec_blink", self.sec_blink ? 1 : 0)
+    self.overlay_text = self.sec_blink ? "SEC1" : "SEC0"
+    self.overlay_col = self.sec_blink ? 0xFFCC11 : 0x888888
+    self.overlay_sec = 3
+    self.overlay_shift_r = false
+  end
+
+  def cycle_left_presets()
+    self.load_cutoffs()
+    var temps = [
+      self.t_violet - 2,
+      (self.t_violet + self.t_ice) / 2,
+      (self.t_ice + self.t_blue) / 2,
+      (self.t_blue + self.t_green) / 2,
+      (self.t_green + self.t_orange) / 2,
+      self.t_orange + 2,
+      999
+    ]
+    var labels = [
+      "<" + str(self.t_violet),
+      "<" + str(self.t_ice),
+      "<" + str(self.t_blue),
+      "<" + str(self.t_green),
+      "<" + str(self.t_orange),
+      str(self.t_orange) + "+",
+      "LIVE"
+    ]
+    self.preset_idx = (self.preset_idx + 1) % size(temps)
+
+    var chosen = temps[self.preset_idx]
+    store.set("test_temp", chosen)
+    self.sync_palette()
+
+    self.overlay_text = labels[self.preset_idx]
+    self.overlay_col = self.skin_col
+    self.overlay_sec = 5
+    self.overlay_shift_r = false
+  end
+
+  def cycle_middle_dimming()
+    var labels = ["AUTO", "100%", "75%", "50%", "25%", "10%"]
+    self.dim_idx = (self.dim_idx + 1) % size(labels)
+
+    self.overlay_text = labels[self.dim_idx]
+    self.overlay_col = 0x22DD55
+    self.overlay_sec = 5
+    self.overlay_shift_r = false
+  end
+
+  def cycle_right_info()
+    self.info_idx = (self.info_idx + 1) % 4
+    self.overlay_sec = 5
+    self.overlay_shift_r = true
+
+    if self.info_idx == 0
+      if self.outdoor_c != nil
+        var rounded = int(self.outdoor_c + (self.outdoor_c >= 0 ? 0.5 : -0.5))
+        self.overlay_text = str(rounded) + "C"
+      else
+        self.overlay_text = "--C"
+      end
+      self.overlay_col = self.skin_col
+    elif self.info_idx == 1
+      self.overlay_text = self.sunrise_str
+      self.overlay_col = 0xFFCC11
+    elif self.info_idx == 2
+      self.overlay_text = self.sunset_str
+      self.overlay_col = 0xFF5511
+    else
+      var bat = sensor.battery()
+      if bat != nil
+        var pct = int(bat)
+        if pct < 0 pct = 0 end
+        if pct > 100 pct = 100 end
+        self.overlay_text = str(pct) + "%"
+        if pct >= 50
+          self.overlay_col = 0x22DD55
+        elif pct >= 20
+          self.overlay_col = 0xFF9911
+        else
+          self.overlay_col = 0xFF2211
+        end
+      else
+        self.overlay_text = "--%"
+        self.overlay_col = 0x888888
+      end
+    end
+  end
+
+  def get_effective_temp()
+    var raw_test = store.get("test_temp")
+    if raw_test != nil
+      var s = str(raw_test)
+      if s != "" && s != "auto" && s != "nil"
+        var t = int(raw_test)
+        if t != 999
+          return t
+        end
+      end
+    end
+    return self.outdoor_c
+  end
+
+  def sync_palette()
+    self.load_cutoffs()
+    var deg = self.get_effective_temp()
+    if deg != self.last_applied_deg
+      self.last_applied_deg = deg
+      self.apply_palette(deg)
+    end
+  end
+
+  def next_rand(max_val)
+    self.rng_state = (self.rng_state * 1103515245 + 12345) & 0x7FFFFFFF
+    return (self.rng_state >> 8) % max_val
+  end
+
+  def shuffle_list(arr)
+    var n = size(arr)
+    var i = n - 1
+    while i > 0
+      var j = self.next_rand(i + 1)
+      var tmp = arr[i]
+      arr[i] = arr[j]
+      arr[j] = tmp
+      i -= 1
+    end
+  end
+
+  def reshuffle_all(hr, mn, sc)
+    self.rng_state = (self.rng_state ^ ((hr * 3600) + (mn * 60) + sc + 9973)) & 0x7FFFFFFF
+    self.shuffle_list(self.order_h5)
+    self.shuffle_list(self.order_h1)
+    self.shuffle_list(self.order_m5)
+    self.shuffle_list(self.order_m1)
+  end
+
+  def current_brightness_pct()
+    if self.dim_idx == 0
+      return self.is_night ? self.night_pct : 100
+    end
+    var levels = [100, 100, 75, 50, 25, 10]
+    return levels[self.dim_idx]
+  end
+
+  def dim(col)
+    var pct = self.current_brightness_pct()
+    if pct >= 100 || col == 0x000000
+      return col
+    end
+    var r = ((col >> 16) & 0xFF) * pct / 100
+    var g = ((col >> 8) & 0xFF) * pct / 100
+    var b = (col & 0xFF) * pct / 100
+    return (r << 16) | (g << 8) | b
+  end
+
+  def set_px(x, y, col)
+    pixel(x, y, self.dim(col))
+  end
+
+  def fetch_weather()
+    if self.busy return end
+    self.busy = true
+    self.busy_sec = 0
+    http.get(self.api_url, / raw, code -> self.handle_reply(raw, code))
+  end
+
+  def apply_palette(deg)
+    if deg == nil
+      self.skin_col = 0x22CC44
+      self.shadow_col = 0x0B5E22
+    elif deg < self.t_violet
+      self.skin_col = 0x9933FF
+      self.shadow_col = 0x3A0D66
+    elif deg < self.t_ice
+      self.skin_col = 0xC8F4FF
+      self.shadow_col = 0x3A6B88
+    elif deg < self.t_blue
+      self.skin_col = 0x2844FF
+      self.shadow_col = 0x0B1566
+    elif deg < self.t_green
+      self.skin_col = 0x22CC44
+      self.shadow_col = 0x0B5E22
+    elif deg < self.t_orange
+      self.skin_col = 0xFF9911
+      self.shadow_col = 0x663300
+    else
+      self.skin_col = 0xFF2211
+      self.shadow_col = 0x660805
+    end
+  end
+
+  def handle_reply(raw, code)
+    self.busy = false
+    self.busy_sec = 0
+
+    if raw == nil || (code != nil && code >= 400)
+      self.fetch_ok = false
+      self.wait_sec = 15
+      return
+    end
+
+    var parsed = json.load(raw)
+    if !isinstance(parsed, map)
+      self.fetch_ok = false
+      self.wait_sec = 15
+      return
+    end
+
+    var current = parsed.find("current")
+    if !isinstance(current, map)
+      self.fetch_ok = false
+      self.wait_sec = 15
+      return
+    end
+
+    var daily = parsed.find("daily")
+    if isinstance(daily, map)
+      var sr_list = daily.find("sunrise")
+      var ss_list = daily.find("sunset")
+      if isinstance(sr_list, list) && size(sr_list) > 0
+        self.sunrise_str = self.extract_hhmm(sr_list[0])
+        store.set("cached_sr", self.sunrise_str)
+      end
+      if isinstance(ss_list, list) && size(ss_list) > 0
+        self.sunset_str = self.extract_hhmm(ss_list[0])
+        store.set("cached_ss", self.sunset_str)
+      end
+    end
+
+    var is_day = current.find("is_day")
+    if is_day != nil
+      self.is_night = (int(is_day) == 0)
+      store.set("cached_night", self.is_night ? 1 : 0)
+    end
+
+    var reading = current.find("temperature_2m")
+    if reading != nil
+      self.outdoor_c = reading
+      self.fetch_ok = true
+      self.wait_sec = 900
+      store.set("cached_c", reading)
+      self.sync_palette()
+    else
+      self.fetch_ok = false
+      self.wait_sec = 15
+    end
+  end
+
+  def loop()
+    self.sync_palette()
+
+    if self.combo_sec > 0
+      self.combo_sec -= 1
+      if self.combo_sec <= 0
+        self.last_btn_side = ""
+      end
+    end
+
+    if self.overlay_sec > 0
+      self.overlay_sec -= 1
+    end
+
+    if self.busy
+      self.busy_sec += 1
+      if self.busy_sec >= 30
+        self.busy = false
+        self.busy_sec = 0
+        self.fetch_ok = false
+        self.wait_sec = 15
+      end
+    end
+
+    self.wait_sec -= 1
+    if self.wait_sec <= 0
+      self.wait_sec = 900
+      self.fetch_weather()
+    end
+  end
+
+  def draw_h_line(x0, y0, len, col)
+    for dx : 0 .. len - 1
+      self.set_px(x0 + dx, y0, col)
+    end
+  end
+
+  def draw_4_blocks_shuffled(y, lit_count, lit_col, unlit_col, order)
+    for slot : 0 .. 3
+      var x = 9 + (slot * 6)
+      self.draw_h_line(x, y, 5, unlit_col)
+    end
+    var k = 0
+    while k < lit_count && k < 4
+      var slot = order[k]
+      var x = 9 + (slot * 6)
+      self.draw_h_line(x, y, 5, lit_col)
+      k += 1
+    end
+  end
+
+  def draw_creeper(sec_on)
+    var base = self.skin_col
+    var dark = self.shadow_col
+    var eye = 0x000000
+    var mouth = (self.sec_blink && sec_on) ? 0xFFCC11 : 0x000000
+
+    var art = [
+      [base, base, base, base, base, base, base, base],
+      [base, dark, dark, base, base, dark, dark, base],
+      [base, eye, eye, base, base, eye, eye, base],
+      [base, eye, eye, dark, dark, eye, eye, base],
+      [base, base, dark, mouth, mouth, dark, base, base],
+      [base, base, mouth, mouth, mouth, mouth, base, base],
+      [base, base, mouth, base, base, mouth, base, base],
+      [base, base, base, base, base, base, base, base]
+    ]
+
+    for py : 0 .. 7
+      for px : 0 .. 7
+        self.set_px(px, py, art[py][px])
+      end
+    end
+
+    if !self.fetch_ok
+      self.set_px(0, 0, 0x660000)
+    end
+  end
+
+  def draw()
+    clear()
+
+    var hr = hour()
+    var mn = minute()
+    var sc = second()
+
+    if hr < 0
+      text(4, 6, "SYNC", self.skin_col)
+      return
+    end
+
+    if mn != self.last_min
+      self.last_min = mn
+      self.reshuffle_all(hr, mn, sc)
+    end
+
+    var sec_on = (sc % 2 == 0)
+    self.draw_creeper(sec_on)
+
+    if self.overlay_sec > 0 && self.overlay_text != ""
+      var tx = (size(self.overlay_text) >= 5) ? 8 : 9
+      if self.overlay_shift_r
+        tx += 1
+      end
+      text(tx, 6, self.overlay_text, self.dim(self.overlay_col))
+      return
+    end
+
+    var h5 = hr / 5
+    var h1 = hr % 5
+    var m5 = mn / 5
+    var m1 = mn % 5
+    var off_gray = 0x282828
+
+    self.draw_4_blocks_shuffled(1, h5, 0xFF2211, off_gray, self.order_h5)
+    self.draw_4_blocks_shuffled(3, h1, 0xFF441A, off_gray, self.order_h1)
+
+    var lit_mask = [false, false, false, false, false, false, false, false, false, false, false]
+    var k = 0
+    while k < m5 && k < 11
+      lit_mask[self.order_m5[k]] = true
+      k += 1
+    end
+
+    var lit_from_left = 0
+    for slot : 0 .. 10
+      var x = 10 + (slot * 2)
+      var col = off_gray
+      if lit_mask[slot]
+        lit_from_left += 1
+        var is_quarter = (lit_from_left % 3 == 0)
+        col = is_quarter ? 0xFF2211 : 0xFFCC11
+      end
+      self.set_px(x, 5, col)
+    end
+
+    self.draw_4_blocks_shuffled(7, m1, 0xFF5500, off_gray, self.order_m1)
+  end
+end
+
+return BerlinUhrMC()
