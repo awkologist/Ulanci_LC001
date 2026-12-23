@@ -1,6 +1,9 @@
-# Berlin Uhr 2 (`v5.6`)
+# Berlin Uhr 2 (v5.6)
 
-A **Berry Script** application for `32 × 8` RGB LED matrix displays (such as Ulanzi TC001 / ESP32 Berry matrix firmwares) combining a **live weather-reactive Minecraft Creeper** with a **shuffled Berlin Uhr (Set Theory Clock)**, automatic **astronomical sunrise/sunset dimming**, **configurable temperature thresholds**, and **3-button hardware controls**.
+A **Berry Script** application for 32 × 8 RGB LED matrix displays (such as Ulanzi TC001 / ESP32 Berry matrix firmwares) combining a **live weather-reactive Minecraft Creeper** with a **Berlin Uhr (Set Theory Clock)**, automatic **astronomical sunrise/sunset dimming**, **configurable temperature thresholds**, and **3-button hardware controls**.
+
+<img width="3200" height="800" alt="awtrix-20261223143620" src="https://github.com/user-attachments/assets/d837f0f5-1d94-4602-a3f6-47f82349b69d" />
+
 
 ---
 
